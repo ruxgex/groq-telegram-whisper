@@ -25,12 +25,13 @@ While it works, the bot shows "typing…" in the chat.
 When a recording has several people, the reply looks like this:
 
 ```
-Person 1: Are you coming tonight?
-
-Person 2: Yes, around eight.
+🔵 Are you coming tonight?
+🟠 Yes, around eight.
 ```
 
-Recordings with one speaker are not labelled. Requests opt out of Deepgram's
+Each colour is a person. When people talk over each other, sentences are kept
+whole and short interruptions are moved after them. Recordings with one speaker
+are not labelled. Requests opt out of Deepgram's
 model training.
 
 Detection happens on Deepgram's side, so it adds no load to the server. Labels

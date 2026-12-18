@@ -10,6 +10,10 @@ use crate::retry::{Retry, with_retries};
 
 const BASE: &str = "https://api.deepgram.com/v1";
 const MODEL: &str = "nova-3";
+const SPEAKER_LABELS: [&str; 8] = ["🔵", "🟠", "🟢", "🟣", "🟡", "🔴", "🟤", "⚪"];
+/// Longest run of words treated as an interruption or a speaker mix-up, rather
+/// than as a turn of its own.
+const MAX_FRAGMENT_WORDS: usize = 5;
 
 #[derive(Clone)]
 pub struct Deepgram {
@@ -121,40 +125,120 @@ impl Deepgram {
     }
 }
 
-/// Returns the plain transcript for a single speaker, or one labelled
-/// paragraph per turn for several.
-fn format_transcript(alt: &Alternative) -> String {
-    let mut turns: Vec<(u32, String)> = Vec::new();
-    for word in &alt.words {
-        let text = word.punctuated_word.as_deref().unwrap_or(&word.word);
-        match turns.last_mut() {
-            Some((speaker, turn)) if word.speaker.is_none_or(|s| s == *speaker) => {
-                turn.push(' ');
-                turn.push_str(text);
+/// Part of a sentence, or a whole one, said by one speaker.
+struct Piece {
+    speaker: u32,
+    text: String,
+    words: usize,
+}
+
+impl Piece {
+    fn ends_sentence(&self) -> bool {
+        self.text.ends_with(['.', '?', '!', '…', '。', '？', '！'])
+    }
+
+    fn append(&mut self, other: &Piece) {
+        self.text.push(' ');
+        self.text.push_str(&other.text);
+        self.words += other.words;
+    }
+}
+
+/// Cuts the words wherever the speaker changes or a sentence ends.
+fn split_pieces(words: &[Word]) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    for word in words {
+        let last = pieces.last_mut();
+        let current = last.as_ref().map(|p| p.speaker);
+        let piece = Piece {
+            speaker: word.speaker.or(current).unwrap_or_default(),
+            text: word.punctuated_word.as_ref().unwrap_or(&word.word).clone(),
+            words: 1,
+        };
+        match last {
+            Some(last) if last.speaker == piece.speaker && !last.ends_sentence() => {
+                last.append(&piece);
             }
-            _ => turns.push((word.speaker.unwrap_or_default(), text.to_owned())),
+            _ => pieces.push(piece),
+        }
+    }
+    pieces
+}
+
+/// Puts sentences back together when people talk over each other, as Deepgram
+/// then switches speaker halfway through them.
+fn join_sentences(pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    for piece in pieces {
+        // Someone resuming after a short interruption: finish their sentence
+        // first, which leaves the interruption after it.
+        let mut interruption = 0;
+        let resumed = out.iter().rposition(|p| {
+            if p.speaker == piece.speaker {
+                return true;
+            }
+            interruption += p.words;
+            false
+        });
+        if let Some(i) = resumed
+            && interruption <= MAX_FRAGMENT_WORDS
+            && !out[i].ends_sentence()
+        {
+            out[i].append(&piece);
+            continue;
+        }
+
+        // A lowercase start continues the previous sentence, so one of the two
+        // speakers is probably wrong. Trust the one with more words.
+        if let Some(last) = out.last_mut()
+            && !last.ends_sentence()
+            && piece.text.starts_with(char::is_lowercase)
+            && last.words.min(piece.words) <= MAX_FRAGMENT_WORDS
+        {
+            if piece.words > last.words {
+                last.speaker = piece.speaker;
+            }
+            last.append(&piece);
+            continue;
+        }
+        out.push(piece);
+    }
+    out
+}
+
+/// Returns the plain transcript for a single speaker, or one line per turn for
+/// several, each starting with the speaker's colour.
+fn format_transcript(alt: &Alternative) -> String {
+    let mut turns: Vec<Piece> = Vec::new();
+    for piece in join_sentences(split_pieces(&alt.words)) {
+        match turns.last_mut() {
+            Some(turn) if turn.speaker == piece.speaker => turn.append(&piece),
+            _ => turns.push(piece),
         }
     }
     if turns.len() < 2 {
         return alt.transcript.trim().to_owned();
     }
 
-    // Number people in the order they first speak.
+    // Give out colours in the order people first speak.
     let mut speakers: Vec<u32> = Vec::new();
-    let turns: Vec<String> = turns
-        .into_iter()
-        .map(|(speaker, turn)| {
+    let lines: Vec<String> = turns
+        .iter()
+        .map(|turn| {
             let index = speakers
                 .iter()
-                .position(|&s| s == speaker)
+                .position(|&s| s == turn.speaker)
                 .unwrap_or_else(|| {
-                    speakers.push(speaker);
+                    speakers.push(turn.speaker);
                     speakers.len() - 1
                 });
-            format!("Person {}: {turn}", index + 1)
+            match SPEAKER_LABELS.get(index) {
+                Some(label) => format!("{label} {}", turn.text),
+                None => format!("Person {}: {}", index + 1, turn.text),
+            }
         })
         .collect();
-    turns.join("\n\n")
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -184,37 +268,111 @@ mod tests {
         assert_eq!(format_transcript(&alt), "Ciao a tutti.");
     }
 
+    /// Builds an alternative from runs of words by the same speaker.
+    fn conversation(runs: &[(u32, &str)]) -> Alternative {
+        let words: Vec<(&str, Option<u32>)> = runs
+            .iter()
+            .flat_map(|&(speaker, text)| text.split(' ').map(move |w| (w, Some(speaker))))
+            .collect();
+        alternative("plain transcript", &words)
+    }
+
     #[test]
     fn several_speakers_are_labelled_per_turn() {
-        let alt = alternative(
-            "Vieni stasera? Sì, alle otto. Perfetto.",
-            &[
-                ("Vieni", Some(0)),
-                ("stasera?", Some(0)),
-                ("Sì,", Some(1)),
-                ("alle", Some(1)),
-                ("otto.", Some(1)),
-                ("Perfetto.", Some(0)),
-            ],
-        );
+        let alt = conversation(&[
+            (0, "Vieni stasera?"),
+            (1, "Sì, alle otto. Porto il vino."),
+            (0, "Perfetto."),
+        ]);
         assert_eq!(
             format_transcript(&alt),
-            "Person 1: Vieni stasera?\n\nPerson 2: Sì, alle otto.\n\nPerson 1: Perfetto."
+            "🔵 Vieni stasera?\n🟠 Sì, alle otto. Porto il vino.\n🔵 Perfetto."
         );
     }
 
     #[test]
     fn speakers_are_numbered_by_first_appearance() {
-        let alt = alternative("A. B.", &[("A.", Some(3)), ("B.", Some(0))]);
-        assert_eq!(format_transcript(&alt), "Person 1: A.\n\nPerson 2: B.");
+        let alt = conversation(&[(3, "A."), (0, "B.")]);
+        assert_eq!(format_transcript(&alt), "🔵 A.\n🟠 B.");
     }
 
     #[test]
     fn words_without_speaker_stay_in_the_current_turn() {
         let alt = alternative("A b. C.", &[("A", Some(0)), ("b.", None), ("C.", Some(1))]);
-        assert_eq!(format_transcript(&alt), "Person 1: A b.\n\nPerson 2: C.");
+        assert_eq!(format_transcript(&alt), "🔵 A b.\n🟠 C.");
         let alt = alternative("A b.", &[("A", None), ("b.", None)]);
         assert_eq!(format_transcript(&alt), "A b.");
+    }
+
+    #[test]
+    fn interruptions_go_after_the_sentence() {
+        let alt = conversation(&[
+            (0, "Mi devi fare un"),
+            (1, "Certo"),
+            (0, "favore, vieni con me."),
+        ]);
+        assert_eq!(
+            format_transcript(&alt),
+            "🔵 Mi devi fare un favore, vieni con me.\n🟠 Certo"
+        );
+    }
+
+    #[test]
+    fn a_sentence_split_between_speakers_goes_to_the_main_one() {
+        let alt = conversation(&[
+            (0, "Ti piace?"),
+            (0, "Non"),
+            (1, "ha alcun senso quello che abbiamo visto."),
+        ]);
+        assert_eq!(
+            format_transcript(&alt),
+            "🔵 Ti piace?\n🟠 Non ha alcun senso quello che abbiamo visto."
+        );
+    }
+
+    #[test]
+    fn long_turns_without_punctuation_are_kept_apart() {
+        let alt = conversation(&[
+            (0, "allora vieni a cena da noi stasera"),
+            (1, "volentieri arrivo verso le otto e mezza"),
+        ]);
+        assert_eq!(
+            format_transcript(&alt),
+            "🔵 allora vieni a cena da noi stasera\n🟠 volentieri arrivo verso le otto e mezza"
+        );
+    }
+
+    #[test]
+    fn overlapping_conversation_stays_readable() {
+        let alt = conversation(&[
+            (0, "Nell'NCLU."),
+            (1, "Ruggi tu mi devi fare un"),
+            (0, "Oggettivamente"),
+            (
+                1,
+                "Quando andiamo a vedere questi film, per favore, devi venire con me.",
+            ),
+            (2, "Ma scusa, ma non senso quello"),
+            (
+                0,
+                "che abbiamo visto, non Perché? Senso ciò che abbiamo visto.",
+            ),
+            (1, "Stai sentendo, no?"),
+            (0, "Non"),
+            (2, "alcun senso ciò che abbiamo visto finora. Perfetto."),
+            (1, "Grazie."),
+        ]);
+        assert_eq!(
+            format_transcript(&alt),
+            "🔵 Nell'NCLU.\n\
+             🟠 Ruggi tu mi devi fare un Quando andiamo a vedere questi film, per favore, devi venire con me.\n\
+             🔵 Oggettivamente\n\
+             🟢 Ma scusa, ma non senso quello che abbiamo visto, non Perché?\n\
+             🔵 Senso ciò che abbiamo visto.\n\
+             🟠 Stai sentendo, no?\n\
+             🟢 Non alcun senso ciò che abbiamo visto finora. Perfetto.\n\
+             🟠 Grazie."
+        );
     }
 
     #[test]
