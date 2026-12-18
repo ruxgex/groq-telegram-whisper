@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::deepgram::Deepgram;
 use crate::groq::Groq;
 use crate::telegram::{Message, Telegram};
 use anyhow::{Result, bail};
@@ -17,6 +18,8 @@ pub struct Config {
 
 pub struct Bot {
     pub tg: Telegram,
+    /// Preferred when configured, because it can tell speakers apart.
+    pub deepgram: Option<Deepgram>,
     pub groq: Groq,
     pub config: Config,
 }
@@ -118,7 +121,7 @@ impl Bot {
             bail!("the file is larger than the 20 MB bots are allowed to download");
         }
 
-        // Show "typing…" while the file downloads and Groq transcribes.
+        // Show "typing…" while the file downloads and is transcribed.
         let typing = {
             let tg = self.tg.clone();
             tokio::spawn(async move {
@@ -136,8 +139,7 @@ impl Bot {
         let data = self.tg.download(&path).await?;
         let downloaded = started.elapsed();
 
-        let mut text = self
-            .groq
+        let (mut text, engine) = self
             .transcribe(data, &format!("audio.{}", media.ext))
             .await?;
         // A late chat action would show "typing…" again after the reply.
@@ -157,12 +159,25 @@ impl Bot {
         }
         tracing::info!(
             chat_id,
+            engine,
             duration = media.duration,
             download_ms = downloaded.as_millis() as u64,
             total_ms = started.elapsed().as_millis() as u64,
             "transcribed"
         );
         Ok(())
+    }
+
+    /// Returns the text and the name of the service that produced it. Groq
+    /// takes over if Deepgram fails, without speaker labels.
+    async fn transcribe(&self, audio: Vec<u8>, file_name: &str) -> Result<(String, &'static str)> {
+        if let Some(deepgram) = &self.deepgram {
+            match deepgram.transcribe(audio.clone()).await {
+                Ok(text) => return Ok((text, "deepgram")),
+                Err(e) => tracing::warn!("deepgram failed, falling back to groq: {e:#}"),
+            }
+        }
+        Ok((self.groq.transcribe(audio, file_name).await?, "groq"))
     }
 }
 

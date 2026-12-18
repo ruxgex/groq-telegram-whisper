@@ -1,4 +1,5 @@
 mod bot;
+mod deepgram;
 mod groq;
 mod telegram;
 
@@ -10,6 +11,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 use crate::bot::{Bot, Config};
+use crate::deepgram::Deepgram;
 use crate::groq::Groq;
 use crate::telegram::Telegram;
 
@@ -41,7 +43,7 @@ async fn main() -> Result<()> {
         .context("ALLOWED_USER_IDS must be a comma-separated list of numeric user IDs")?
         .unwrap_or_default();
 
-    // One pooled client for everything: connections to Telegram and Groq stay
+    // One pooled client for everything: connections to each service stay
     // open between requests, so only the first one pays for TCP + TLS.
     let http = reqwest::Client::builder()
         .tcp_nodelay(true)
@@ -51,16 +53,26 @@ async fn main() -> Result<()> {
         .build()?;
 
     let tg = Telegram::new(http.clone(), token);
+    let deepgram = env("DEEPGRAM_API_KEY")
+        .map(|key| Deepgram::new(http.clone(), key, language.as_deref()))
+        .transpose()?;
+    if let Some(deepgram) = &deepgram
+        && let Err(e) = deepgram.warm_up().await
+    {
+        tracing::warn!("Deepgram is unavailable, messages will fall back to Groq: {e:#}");
+    }
+    let speaker_labels = deepgram.is_some();
     let groq = Groq::new(http, groq_key, model.clone(), language);
     groq.warm_up().await?;
     tg.delete_webhook().await?;
 
     let bot = Arc::new(Bot {
         tg: tg.clone(),
+        deepgram,
         groq,
         config: Config { allowed_users },
     });
-    tracing::info!(%model, "bot started");
+    tracing::info!(%model, speaker_labels, "bot started");
 
     // Docker stops containers with SIGTERM, which PID 1 ignores unless handled.
     let mut sigterm = signal(SignalKind::terminate())?;
