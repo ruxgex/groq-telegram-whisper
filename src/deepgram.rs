@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use reqwest::{Client, Url};
 use serde::Deserialize;
+
+use crate::retry::{Retry, with_retries};
 
 const BASE: &str = "https://api.deepgram.com/v1";
 const MODEL: &str = "nova-3";
@@ -85,9 +87,11 @@ impl Deepgram {
     }
 
     /// Transcribes `audio`, labelling each speaker if there are several.
-    ///
-    /// Failures aren't retried: the caller falls back to Groq instead.
     pub async fn transcribe(&self, audio: Vec<u8>) -> Result<String> {
+        with_retries("deepgram", || self.request(audio.clone())).await
+    }
+
+    async fn request(&self, audio: Vec<u8>) -> Result<String, Retry> {
         let resp = self
             .http
             .post(self.listen_url.clone())
@@ -97,21 +101,22 @@ impl Deepgram {
             .body(audio)
             .timeout(Duration::from_secs(60))
             .send()
-            .await?;
+            .await
+            .map_err(Retry::network)?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("Deepgram returned {status}: {body}");
+        if !resp.status().is_success() {
+            return Err(Retry::from_response("Deepgram", resp).await);
         }
-        let body: Response = resp.json().await.context("invalid Deepgram response")?;
+        let body: Response = resp.json().await.map_err(|e| {
+            Retry::Never(anyhow::Error::from(e).context("invalid Deepgram response"))
+        })?;
         let alternative = body
             .results
             .channels
             .into_iter()
             .next()
             .and_then(|c| c.alternatives.into_iter().next())
-            .context("Deepgram returned no transcript")?;
+            .ok_or_else(|| Retry::Never(anyhow::anyhow!("Deepgram returned no transcript")))?;
         Ok(format_transcript(&alternative))
     }
 }

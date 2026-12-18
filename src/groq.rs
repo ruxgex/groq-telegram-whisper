@@ -3,12 +3,13 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use reqwest::Client;
 use reqwest::multipart::{Form, Part};
-use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
+use crate::retry::{Retry, with_retries};
+
 const BASE: &str = "https://api.groq.com/openai/v1";
-const MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Clone)]
 pub struct Groq {
@@ -48,18 +49,7 @@ impl Groq {
     }
 
     pub async fn transcribe(&self, audio: Vec<u8>, file_name: &str) -> Result<String> {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match self.request(audio.clone(), file_name).await {
-                Ok(text) => return Ok(text),
-                Err(Retry::After(wait, err)) if attempt < MAX_ATTEMPTS => {
-                    tracing::warn!("groq attempt {attempt} failed, retrying in {wait:?}: {err:#}");
-                    tokio::time::sleep(wait).await;
-                }
-                Err(Retry::After(_, err) | Retry::Never(err)) => return Err(err),
-            }
-        }
+        with_retries("groq", || self.request(audio.clone(), file_name)).await
     }
 
     async fn request(&self, audio: Vec<u8>, file_name: &str) -> Result<String, Retry> {
@@ -80,36 +70,15 @@ impl Groq {
             .timeout(Duration::from_secs(60))
             .send()
             .await
-            .map_err(|e| Retry::After(Duration::from_millis(300), e.into()))?;
+            .map_err(Retry::network)?;
 
-        let status = resp.status();
-        if status.is_success() {
-            let body: Transcription = resp.json().await.map_err(|e| {
-                Retry::Never(anyhow::Error::from(e).context("invalid Groq response"))
-            })?;
-            return Ok(body.text.trim().to_owned());
+        if !resp.status().is_success() {
+            return Err(Retry::from_response("Groq", resp).await);
         }
-
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|secs| Duration::from_secs_f64(secs.clamp(0.0, 10.0)));
-        let body = resp.text().await.unwrap_or_default();
-        let err = anyhow::anyhow!("Groq returned {status}: {body}");
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            Err(Retry::After(
-                retry_after.unwrap_or(Duration::from_secs(1)),
-                err,
-            ))
-        } else {
-            Err(Retry::Never(err))
-        }
+        let body: Transcription = resp
+            .json()
+            .await
+            .map_err(|e| Retry::Never(anyhow::Error::from(e).context("invalid Groq response")))?;
+        Ok(body.text.trim().to_owned())
     }
-}
-
-enum Retry {
-    After(Duration, anyhow::Error),
-    Never(anyhow::Error),
 }

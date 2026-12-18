@@ -20,7 +20,8 @@ pub struct Bot {
     pub tg: Telegram,
     /// Preferred when configured, because it can tell speakers apart.
     pub deepgram: Option<Deepgram>,
-    pub groq: Groq,
+    /// Only set when Groq is enabled.
+    pub groq: Option<Groq>,
     pub config: Config,
 }
 
@@ -168,16 +169,21 @@ impl Bot {
         Ok(())
     }
 
-    /// Returns the text and the name of the service that produced it. Groq
-    /// takes over if Deepgram fails, without speaker labels.
+    /// Returns the text and the name of the service that produced it. If Groq
+    /// is enabled it takes over when Deepgram fails, without speaker labels.
     async fn transcribe(&self, audio: Vec<u8>, file_name: &str) -> Result<(String, &'static str)> {
-        if let Some(deepgram) = &self.deepgram {
-            match deepgram.transcribe(audio.clone()).await {
-                Ok(text) => return Ok((text, "deepgram")),
-                Err(e) => tracing::warn!("deepgram failed, falling back to groq: {e:#}"),
-            }
+        match (&self.deepgram, &self.groq) {
+            (Some(deepgram), None) => Ok((deepgram.transcribe(audio).await?, "deepgram")),
+            (Some(deepgram), Some(groq)) => match deepgram.transcribe(audio.clone()).await {
+                Ok(text) => Ok((text, "deepgram")),
+                Err(e) => {
+                    tracing::warn!("deepgram failed, falling back to groq: {e:#}");
+                    Ok((groq.transcribe(audio, file_name).await?, "groq"))
+                }
+            },
+            (None, Some(groq)) => Ok((groq.transcribe(audio, file_name).await?, "groq")),
+            (None, None) => bail!("no transcription service is configured"),
         }
-        Ok((self.groq.transcribe(audio, file_name).await?, "groq"))
     }
 }
 

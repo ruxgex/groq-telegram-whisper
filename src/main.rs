@@ -1,12 +1,13 @@
 mod bot;
 mod deepgram;
 mod groq;
+mod retry;
 mod telegram;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -30,8 +31,15 @@ async fn main() -> Result<()> {
         .init();
 
     let token = env("TELEGRAM_BOT_TOKEN").context("TELEGRAM_BOT_TOKEN is not set")?;
-    let groq_key = env("GROQ_API_KEY").context("GROQ_API_KEY is not set")?;
-    let model = env("GROQ_MODEL").unwrap_or_else(|| "whisper-large-v3-turbo".into());
+    let groq_enabled = match env("GROQ_ENABLED").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => bail!("GROQ_ENABLED must be true or false, not {other:?}"),
+    };
+    let deepgram_key = env("DEEPGRAM_API_KEY");
+    if deepgram_key.is_none() && !groq_enabled {
+        bail!("DEEPGRAM_API_KEY is not set (or set GROQ_ENABLED=true to use Groq instead)");
+    }
     let language = env("WHISPER_LANGUAGE");
     let allowed_users = env("ALLOWED_USER_IDS")
         .map(|v| {
@@ -53,17 +61,31 @@ async fn main() -> Result<()> {
         .build()?;
 
     let tg = Telegram::new(http.clone(), token);
-    let deepgram = env("DEEPGRAM_API_KEY")
-        .map(|key| Deepgram::new(http.clone(), key, language.as_deref()))
+    let groq = if groq_enabled {
+        let key = env("GROQ_API_KEY").context("GROQ_API_KEY is not set")?;
+        let model = env("GROQ_MODEL").unwrap_or_else(|| "whisper-large-v3-turbo".into());
+        let groq = Groq::new(http.clone(), key, model, language.clone());
+        groq.warm_up().await?;
+        Some(groq)
+    } else {
+        None
+    };
+    let deepgram = deepgram_key
+        .map(|key| Deepgram::new(http, key, language.as_deref()))
         .transpose()?;
     if let Some(deepgram) = &deepgram
         && let Err(e) = deepgram.warm_up().await
     {
+        if groq.is_none() {
+            return Err(e);
+        }
         tracing::warn!("Deepgram is unavailable, messages will fall back to Groq: {e:#}");
     }
-    let speaker_labels = deepgram.is_some();
-    let groq = Groq::new(http, groq_key, model.clone(), language);
-    groq.warm_up().await?;
+    let (engine, fallback) = match (&deepgram, &groq) {
+        (Some(_), Some(_)) => ("deepgram", "groq"),
+        (Some(_), None) => ("deepgram", "none"),
+        _ => ("groq", "none"),
+    };
     tg.delete_webhook().await?;
 
     let bot = Arc::new(Bot {
@@ -72,7 +94,7 @@ async fn main() -> Result<()> {
         groq,
         config: Config { allowed_users },
     });
-    tracing::info!(%model, speaker_labels, "bot started");
+    tracing::info!(engine, fallback, "bot started");
 
     // Docker stops containers with SIGTERM, which PID 1 ignores unless handled.
     let mut sigterm = signal(SignalKind::terminate())?;

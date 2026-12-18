@@ -1,8 +1,9 @@
 # groq-telegram-whisper
 
-A Telegram bot that transcribes voice messages with Groq's
-`whisper-large-v3-turbo` and replies with the text. With an optional Deepgram
-key, it also labels who is speaking.
+A Telegram bot that transcribes voice messages with
+[Deepgram](https://deepgram.com) Nova-3 and replies with the text, labelling
+who is speaking when there are several people. Groq's Whisper can be enabled as
+a fallback.
 
 It handles voice messages, audio files and video notes.
 
@@ -21,9 +22,7 @@ While it works, the bot shows "typing…" in the chat.
 
 ## Speaker labels
 
-Groq can't tell speakers apart, so set `DEEPGRAM_API_KEY` to transcribe with
-[Deepgram](https://deepgram.com) Nova-3 instead. When a recording has several
-people, the reply looks like this:
+When a recording has several people, the reply looks like this:
 
 ```
 Person 1: Are you coming tonight?
@@ -31,19 +30,24 @@ Person 1: Are you coming tonight?
 Person 2: Yes, around eight.
 ```
 
-Recordings with one speaker are not labelled. If Deepgram fails, for example
-because its credit has run out, the bot falls back to Groq and replies without
-labels. Requests opt out of Deepgram's model training.
+Recordings with one speaker are not labelled. Requests opt out of Deepgram's
+model training.
 
 Detection happens on Deepgram's side, so it adds no load to the server. Labels
 can be wrong when people talk over each other or say only a word or two.
 
+## Groq
+
+Groq is off by default, and nothing is sent to it. To turn it on, set
+`GROQ_ENABLED=true` and `GROQ_API_KEY`. It then takes over when Deepgram fails,
+or handles everything if `DEEPGRAM_API_KEY` isn't set. It can't tell speakers
+apart, so its replies have no labels.
+
 ## Setup
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and get the token.
-2. Get an API key at <https://console.groq.com/keys>.
-3. Optionally, get a key at <https://console.deepgram.com> for speaker labels.
-4. Copy `.env.example` to `.env` and fill it in.
+2. Get an API key at <https://console.deepgram.com>.
+3. Copy `.env.example` to `.env` and fill it in.
 
 ### Docker
 
@@ -66,14 +70,15 @@ cargo run --release
 | Variable | Default | Meaning |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | required | Bot token from BotFather |
-| `GROQ_API_KEY` | required | Groq API key |
-| `DEEPGRAM_API_KEY` | none | Transcribes with Deepgram and labels speakers. Groq becomes the fallback |
-| `GROQ_MODEL` | `whisper-large-v3-turbo` | Any Groq speech-to-text model |
+| `DEEPGRAM_API_KEY` | required | Deepgram API key. Optional if Groq is enabled |
 | `WHISPER_LANGUAGE` | auto-detect | ISO-639-1 code, e.g. `it`. Setting it is slightly faster and more accurate |
 | `ALLOWED_USER_IDS` | anyone | Comma-separated Telegram user IDs. Send `/start` to the bot to see yours |
 | `RUST_LOG` | `info` | Log level |
+| `GROQ_ENABLED` | `false` | Set to `true` to use Groq as the fallback |
+| `GROQ_API_KEY` | none | Groq API key, required if Groq is enabled |
+| `GROQ_MODEL` | `whisper-large-v3-turbo` | Any Groq speech-to-text model |
 
-Groq's 429 and 5xx responses are retried, and the `retry-after` header is
+429 and 5xx responses are retried, and the `retry-after` header is
 respected.
 
 ## Limits
